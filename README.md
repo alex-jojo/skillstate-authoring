@@ -30,8 +30,10 @@ The model starts with an empty state when the seed is omitted. On each round it 
 - [Writer](skillstate/author.py) loads the input, proposes updates, checkpoints each round and exports the state.
 - [Thinking client](skillstate/thinking_patch.py), [patch grammar](skillstate/patch_wire.py) and [chat client](skillstate/vllm_client.py) implement the model interfaces.
 
-## Known limitation
+## Reader evidence
 
-A reader defines how a trajectory becomes evidence. The current validator accepts an unconditional constant observation. A candidate predicting the same constant can therefore receive a match on every trajectory regardless of its content.
+A reader can extract a recorded result, use an outcome to guard a constant, or use a verdict to select the observation relation. The writer rejects new readers whose claims have no source field. During replay, each admitted observation lists its source fields as JSON Pointers into the original episode. A missing field produces a gap. A field that explicitly records `false` or `null` can still supply an observed value.
 
-In the 16-instance run, all 63 exported predictions exhibited this behavior (40 predicted `true`, 23 predicted `null`). An offline replay retained all 1,260 matches after removing every trajectory field except its ID. These counts describe training-time exports. Held-out solver performance was not evaluated in that run.
+For a graded record with `input`, `submitted` and a Boolean `feedback.correct`, a reader of `$episode.submitted` can set `relation` to `["if", "$episode.feedback.correct", "eq", "ne"]`. A failed submission then excludes just that answer. Its input and proposed answer alone cannot establish the result. For other record formats, the reader author must identify the outcome and interpret it according to the public contract.
+
+The original 16-instance run exported 63 constant predictions (40 `true`, 23 `null`) with 1,260 matches. Rechecking those archived readers with this validator yields zero supported exports. Held-out solver performance was not evaluated in that run.

@@ -96,6 +96,76 @@ def evaluate(expr, env):
     raise Unobserved(f"Invalid operand type for {op}")
 
 
+def field_path(expr):
+    """Recognize a direct reference, including literal-key/index access."""
+    if isinstance(expr, str) and expr.startswith("$"):
+        return tuple(expr[1:].split("."))
+    if isinstance(expr, list) and expr[0] == "at":
+        _, collection, key = expr
+        quoted = isinstance(key, list) and key[0] == "literal"
+        if quoted:
+            key = key[1]
+        if type(key) is int or (isinstance(key, str) and (quoted or not key.startswith("$"))):
+            path = field_path(collection)
+            if path:
+                return (*path, key)
+    return ()
+
+
+def project_field(collection, key):
+    """Keep the original event address when projecting through a computed list."""
+    if isinstance(collection, list):
+        if collection[0] == "list" and type(key) is int and 0 <= key < len(collection) - 1:
+            return collection[key + 1]
+        if collection[0] == "pluck" and type(key) is int:
+            return project_field(project_field(collection[1], key), collection[2])
+        if collection[0] == "if":
+            _, test, yes, no = collection
+            return ["if", test, project_field(yes, key), project_field(no, key)]
+    return ["at", collection, key]
+
+
+def evidence_paths(expr, env=None):
+    """Find source fields in a claim. With an environment, follow the executed branch."""
+    path = field_path(expr)
+    if path:
+        return {path}
+    if not isinstance(expr, list) or expr[0] == "literal":
+        return set()
+    op, *args = expr
+    if op in ("eq", "minus", "lt"):
+        left, right = args
+        left_field = field_path(left)
+        if canonical(left) == canonical(right) or (left_field and left_field == field_path(right)):
+            return set()
+    if op == "if":
+        test, yes, no = args
+        if canonical(yes) == canonical(no):
+            return evidence_paths(yes, env)
+        if type(test) is bool or env is not None:
+            branch = yes if truth(evaluate(test, env)) else no
+            args = [test, branch]
+    if op in ("and", "or"):
+        stop = op == "or"
+        left, right = args
+        if (any(arg is stop for arg in args) or canonical(left) == canonical(["not", right])
+                or canonical(right) == canonical(["not", left])):
+            return set()
+        if env is not None and truth(evaluate(args[0], env)) is stop:
+            args = args[:1]
+    if op == "at" and isinstance(args[0], list) and args[0][0] == "list" and type(args[1]) is int:
+        elements = args[0][1:]
+        if 0 <= args[1] < len(elements):
+            return evidence_paths(elements[args[1]], env)
+        return set()
+    if op == "at" and env is not None:
+        collection, key = args
+        parent = field_path(collection)
+        if parent:
+            return {(*parent, evaluate(key, env))} | evidence_paths(key, env)
+    return set().union(*(evidence_paths(arg, env) for arg in args))
+
+
 def boolean_functions(features, max_inputs):
     """Enumerate each Boolean function depending on at most 0, 1 or 2 inputs once."""
     yield False

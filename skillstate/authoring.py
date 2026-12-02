@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 import hashlib
 import re
 
-from .expressions import Unobserved, boolean_functions, canonical, describe, evaluate, truth, validate
+from .expressions import (Unobserved, boolean_functions, canonical, describe, evaluate,
+                          evidence_paths, field_path, project_field, truth, validate)
 
 
 def identifier(value):
@@ -47,6 +48,57 @@ def compare(prediction, observation):
     return "match" if value == canonical(observation["value"]) else "conflict"
 
 
+def record_paths(expressions, reader, env=None, index=None):
+    """Resolve claim inputs to episode fields. Iterating a list alone supplies no claim."""
+    paths = set()
+    for expr in expressions:
+        for path in evidence_paths(expr, env):
+            root, *keys = path
+            if root == "episode":
+                paths.add(path)
+            elif "each" in reader and root in ("event", "previous"):
+                if index is None:
+                    paths.update(evidence_paths(reader["each"]))
+                    continue
+                position = index - (2 if root == "previous" else 1)
+                if position >= 0:
+                    access = project_field(reader["each"], position)
+                    for key in keys:
+                        access = project_field(access, key)
+                    paths.update(evidence_paths(access, env))
+    return {path for path in paths if len(path) > 1 and path[:2] != ("episode", "id")}
+
+
+def claim_expressions(reader):
+    return [reader.get("when", True), reader.get("relation", "eq"), reader["observed"]]
+
+
+def field_pointer(path):
+    return "/" + "/".join(str(key).replace("~", "~0").replace("/", "~1") for key in path[1:])
+
+
+def observation_fields(reader, env, index, relation):
+    fields = record_paths(claim_expressions(reader), reader, env, index)
+    direct_inputs = (expr for expr in reader["context"].values() if field_path(expr))
+    inputs = record_paths(direct_inputs, reader, env, index)
+    episode = env["episode"]
+    if "input" in episode and "submitted" in episode:
+        # A proposed answer and the input to that proposal are available before grading.
+        inputs.update({("episode", "input"), ("episode", "submitted")})
+        feedback = episode.get("feedback")
+        if (field_path(reader["observed"]) == ("episode", "submitted")
+                and isinstance(feedback, dict) and "correct" in feedback):
+            if ("episode", "feedback", "correct") not in fields:
+                raise Unobserved("The submitted answer needs its recorded feedback.correct verdict")
+            correct = feedback["correct"]
+            if type(correct) is not bool or relation != ("eq" if correct else "ne"):
+                raise Unobserved("The observation relation disagrees with the submission verdict")
+    for path in fields:
+        if all(path[:len(key)] != key for key in inputs):
+            return sorted(field_pointer(field) for field in fields)
+    raise Unobserved("No recorded field outside the pre-decision context supports this observation")
+
+
 def observe(reader, episode):
     env = {"episode": episode}
     evidence, gaps = [], []
@@ -71,7 +123,9 @@ def observe(reader, episode):
                 raise ValueError(f"Invalid observation relation at {source}")
             if relation == "one_of" and (not isinstance(value, list) or not value):
                 raise ValueError(f"one_of requires at least one allowed value at {source}")
-            evidence.append(dict(source=source, context=context, relation=relation, value=value))
+            fields = observation_fields(reader, env, index, relation)
+            evidence.append(dict(source=source, context=context, relation=relation, value=value,
+                                 fields=fields))
         except Unobserved as exc:
             gaps.append({"source": source, "reason": str(exc)})
     return evidence, gaps
@@ -147,6 +201,8 @@ class AuthoringState:
             for key in ("observed", "when", "relation"):
                 if key in reader:
                     validate(reader[key], {"episode", "event", "previous"})
+            if not record_paths(claim_expressions(reader), reader):
+                raise ValueError("A reader must extract a recorded result or use recorded feedback in when or relation")
             bind(state.readers, identifier(reader["id"]), reader)
         for candidate in patch.get("candidates", []):
             exact_keys(candidate, ("question", "predict"), ("when",))
