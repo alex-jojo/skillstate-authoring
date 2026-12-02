@@ -1,0 +1,1 @@
+Each episode records the dial reading before a single adjustment and the measured reading after it.

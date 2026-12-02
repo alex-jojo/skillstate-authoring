@@ -1,0 +1,18 @@
+{
+  "questions": [
+    {"id": "reading", "question": "What reading follows one adjustment?"}
+  ],
+  "readers": [
+    {
+      "id": "measurement",
+      "question": "reading",
+      "basis": "Each episode records the dial reading before a single adjustment and the measured reading after it.",
+      "context": {"start": "$episode.before"},
+      "observed": "$episode.after"
+    }
+  ],
+  "candidates": [
+    {"question": "reading", "predict": 1},
+    {"question": "reading", "predict": ["plus", "$context.start", 1]}
+  ]
+}
