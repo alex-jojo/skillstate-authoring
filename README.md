@@ -34,6 +34,8 @@ The model starts with an empty state when the seed is omitted. On each round it 
 
 A reader can extract a recorded result, use an outcome to guard a constant, or use a verdict to select the observation relation. The writer rejects new readers whose claims have no source field. During replay, each admitted observation lists its source fields as JSON Pointers into the original episode. A missing field produces a gap. A field that explicitly records `false` or `null` can still supply an observed value.
 
+Before accepting a patch, the writer checks each proposed reader against all episodes seen so far. A type error, or a replay with gaps and no observations, sends the patch back for repair. A valid guard with no hits leaves the reader dormant. Later episodes can activate it, along with candidates waiting for its context. The per-question `reader_health` records event counts, guard hits, observations and errors. Each explicit candidate must have a reader for that question that binds its named inputs together. Rejected attempts and their diagnostics appear in `calls.jsonl`.
+
 For a graded record with `input`, `submitted` and a Boolean `feedback.correct`, a reader of `$episode.submitted` can set `relation` to `["if", "$episode.feedback.correct", "eq", "ne"]`. A failed submission then excludes just that answer. Its input and proposed answer alone cannot establish the result. For other record formats, the reader author must identify the outcome and interpret it according to the public contract.
 
 The original 16-instance run exported 63 constant predictions (40 `true`, 23 `null`) with 1,260 matches. Rechecking those archived readers with this validator yields zero supported exports. Held-out solver performance was not evaluated in that run.

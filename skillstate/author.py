@@ -61,6 +61,7 @@ def run_lock(directory):
 
 def summarize(readout):
     return {k: {"status": v["status"], "observation_count": len(v["evidence"]),
+                "reader_health": v["reader_health"], "pending_candidates": len(v["pending"]),
                 "live_count": len(v["live"]), "rejected_count": len(v["rejected"]),
                 "live_examples": [{"when": c["when"], "predict": c["predict"]} for c in v["live"][:4]],
                 "conflict_examples": [{"when": c["when"], "predict": c["predict"], "source": c["conflicts"][0]}
@@ -69,8 +70,17 @@ def summarize(readout):
 
 
 def propose(config, state, episode, previous):
+    waiting = [(q, rid) for q, row in previous.items() for rid, health in row["reader_health"].items()
+               if health["status"] == "dormant"]
+    if waiting:
+        # A waiting reader may succeed or expose an error on this episode for the first time.
+        _, previous = state.apply(episode, {})
     payload = {"contract": state.contract, "questions": list(state.questions.values()),
                "readers": list(state.readers.values()), "previous": summarize(previous), "new_episode": episode}
+    repairs = [rid for q, rid in waiting if previous[q]["reader_health"][rid]["status"] == "invalid"]
+    if repairs:
+        payload["repair_request"] = ("These waiting readers failed on replay. Consult their reader_health and "
+                                     "propose a corrected reader for the same question: " + ", ".join(repairs))
     messages = [{"role": "system", "content": INSTRUCTION + "\nIn an each reader, $previous is the preceding item or null for the first item."},
                 {"role": "user", "content": canonical(payload)}]
     error = ""
@@ -87,9 +97,8 @@ def propose(config, state, episode, previous):
         try:
             feedback = []
             if error:
-                if invalid_output and thinking:
-                    feedback.append({"role": "assistant", "content": invalid_output})
-                feedback.append({"role": "user", "content": f"Repair the patch. Validation error: {error}"})
+                feedback.append({"role": "user", "content": f"Repair the patch. Validation error: {error}"
+                                 + (f"\nRejected output: {invalid_output[:2000]}" if invalid_output else "")})
             cap = min(16384, 8192 + (attempt - 1) * 2048) if thinking else min(8192, 2048 * (2 ** (attempt - 1)))
             if thinking:
                 response = complete_patch(config.endpoint.rstrip("/"), config.model, messages + feedback,
@@ -112,17 +121,17 @@ def propose(config, state, episode, previous):
                 raise ValueError(f"Incomplete model response: {choice['finish_reason']}")
             invalid_output = message["content"][:6000]
             patch = json.loads(message["content"])
-            updated = state.update(episode, patch)
-            checked = updated.read()
+            updated, checked = state.apply(episode, patch)
             audit["accepted"] = True
+            audit["reader_status"] = {r["id"]: checked[r["question"]]["reader_health"][r["id"]]["status"]
+                                      for r in patch.get("readers", [])}
             return patch, updated, checked
         except (KeyError, IndexError, ValueError, TypeError, OSError, RuntimeError) as exc:
             error = str(exc)[:500]
             audit.update(accepted=False, error=error)
         finally:
-            if thinking:
-                with (config.out / "calls.jsonl").open("a", encoding="utf-8") as stream:
-                    stream.write(canonical({"episode": episode["id"], **audit}) + "\n")
+            with (config.out / "calls.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(canonical({"episode": episode["id"], **audit}) + "\n")
     raise ValueError(f"Model update failed for {episode['id']}: {error}")
 
 
@@ -157,18 +166,15 @@ def run(config, contract, episodes, seed):
                 turn = load(saved)
                 if turn["episode_sha256"] != digest(episode):
                     raise ValueError(f"Checkpoint mismatch at round {n}")
-                state = state.update(episode, turn["patch"])
-                readout = state.read()
+                state, readout = state.apply(episode, turn["patch"])
                 continue
             if n == 1 and seed is not None:
-                state = state.update(episode, seed)
-                readout = state.read()
+                state, readout = state.apply(episode, seed)
             if config.model:
                 patch, state, readout = propose(config, state, episode, readout)
             else:
                 patch = {}
-                state = state.update(episode, patch)
-                readout = state.read()
+                state, readout = state.apply(episode, patch)
             if n == 1 and seed is not None:
                 patch = {k: seed.get(k, []) + patch.get(k, []) for k in ("questions", "readers", "candidates")}
             write_json(saved, {"episode_id": episode["id"], "episode_sha256": digest(episode),

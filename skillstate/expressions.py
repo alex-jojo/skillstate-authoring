@@ -12,12 +12,34 @@ class Unobserved(ValueError):
     """The supplied record does not provide a value of the expected type."""
 
 
+class OperandTypeError(Unobserved):
+    """An evaluated expression received an incompatible JSON type."""
+
+
+def json_type(value):
+    return {bool: "boolean", int: "number", float: "number", str: "string",
+            list: "array", dict: "object", type(None): "null"}[type(value)]
+
+
+def check_comparison(left, right):
+    if left and right and left != right and "null" not in (left, right):
+        raise OperandTypeError(f"eq compares incompatible types: {left} and {right}")
+
+
 ARITY = {"literal": 1, "not": 1, "length": 1, "if": 3, "swap": 3,
          "eq": 2, "and": 2, "or": 2, "contains": 2, "pluck": 2, "at": 2,
          "plus": 2, "minus": 2, "lt": 2, "list": None}
 
+OPERAND_TYPES = {"if": ("boolean", None, None), "and": ("boolean", "boolean"),
+                 "or": ("boolean", "boolean"), "not": ("boolean",),
+                 "pluck": ("array", None), "swap": ("array", "number", "number"),
+                 "plus": ("number", "number"), "minus": ("number", "number"),
+                 "lt": ("number", "number")}
 
-def validate(expr, roots):
+
+def validate(expr, roots, expected=None):
+    """Validate syntax and any types known before a record is available."""
+    kind = None
     if isinstance(expr, str) and expr.startswith("$"):
         parts = expr[1:].split(".")
         if parts[0] not in roots or not all(parts):
@@ -28,16 +50,33 @@ def validate(expr, roots):
         op, *args = expr
         if ARITY[op] is not None and len(args) != ARITY[op]:
             raise ValueError(f"Wrong argument count for {op}")
-        if op != "literal":
-            for arg in args:
-                validate(arg, roots)
+        if op == "literal":
+            kind = json_type(args[0])
+        else:
+            operands = OPERAND_TYPES.get(op, (None,) * len(args))
+            types = [validate(arg, roots, wanted) for arg, wanted in zip(args, operands)]
+            if op == "eq":
+                check_comparison(*types)
+            if op in ("eq", "not", "and", "or", "lt", "contains"):
+                kind = "boolean"
+            elif op in ("list", "pluck", "swap"):
+                kind = "array"
+            elif op in ("plus", "minus", "length"):
+                kind = "number"
+            elif op == "if" and types[1] == types[2]:
+                kind = types[1]
     elif isinstance(expr, dict):
         raise ValueError("Wrap constant objects in a literal expression")
+    else:
+        kind = json_type(expr)
+    if expected and kind and kind != expected:
+        raise OperandTypeError(f"Expected {expected}, got {kind} in {canonical(expr)}")
+    return kind
 
 
 def truth(value):
     if type(value) is not bool:
-        raise Unobserved("Expected a Boolean")
+        raise OperandTypeError("Expected a Boolean")
     return value
 
 
@@ -49,7 +88,7 @@ def item(value, key):
     raise Unobserved(f"Missing field or position: {key}")
 
 
-def evaluate(expr, env):
+def evaluate(expr, env, *, check_types=False):
     if isinstance(expr, str) and expr.startswith("$"):
         value = env
         for part in expr[1:].split("."):
@@ -58,16 +97,19 @@ def evaluate(expr, env):
     if not isinstance(expr, list):
         return expr
     op, *args = expr
+    def operand(arg):
+        return evaluate(arg, env, check_types=check_types)
+
     if op == "literal":
         return args[0]
     if op == "if":
-        branch = args[1] if truth(evaluate(args[0], env)) else args[2]
-        return evaluate(branch, env)
+        branch = args[1] if truth(operand(args[0])) else args[2]
+        return operand(branch)
     if op == "and":
-        return truth(evaluate(args[0], env)) and truth(evaluate(args[1], env))
+        return truth(operand(args[0])) and truth(operand(args[1]))
     if op == "or":
-        return truth(evaluate(args[0], env)) or truth(evaluate(args[1], env))
-    values = [evaluate(arg, env) for arg in args]
+        return truth(operand(args[0])) or truth(operand(args[1]))
+    values = [operand(arg) for arg in args]
     if op == "list":
         return values
     first = values[0]
@@ -76,6 +118,8 @@ def evaluate(expr, env):
     if op == "length" and isinstance(first, (dict, str, list)):
         return len(first)
     if op == "eq":
+        if check_types:
+            check_comparison(json_type(first), json_type(values[1]))
         return canonical(first) == canonical(values[1])
     if op == "at":
         return item(first, values[1])
@@ -93,7 +137,7 @@ def evaluate(expr, env):
         return result
     if op in ("lt", "plus", "minus") and all(type(x) in (int, float) for x in values):
         return {"lt": operator.lt, "plus": operator.add, "minus": operator.sub}[op](*values)
-    raise Unobserved(f"Invalid operand type for {op}")
+    raise OperandTypeError(f"Invalid operand type for {op}: {', '.join(json_type(v) for v in values)}")
 
 
 def field_path(expr):
