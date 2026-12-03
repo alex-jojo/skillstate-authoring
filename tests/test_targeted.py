@@ -82,22 +82,26 @@ class TargetFirstTests(unittest.TestCase):
                          [("reader", True), ("rule", False), ("rule", True)])
         self.assertEqual(len(rows["target"]["live"][0]["matches"]), 2)
 
-    def test_inferred_target_precedes_episode_and_failure_is_resumable(self):
+    def test_automatic_target_uses_visible_event_and_failure_is_resumable(self):
         self.args.target = None
         self.args.evidence_only = True
-        inferred = {**TARGET, "inputs": [{"name": "reading", "type": "number", "description": "Reading before adjustment"}]}
         def first(endpoint, model, messages, cap, fmt, attempt):
-            if fmt["json_schema"]["name"] == "target":
-                self.assertEqual(json.loads(messages[1]["content"]), {"public_task": CONTRACT})
-                return reply(inferred)
+            self.assertEqual(fmt["json_schema"]["name"], "acquisition")
+            payload = json.loads(messages[1]["content"])
+            self.assertEqual(json.loads(payload["ordered_samples"][0]["record"]), {"before": 0, "after": 1})
+            self.assertIn("transition $event.after", payload["plans"])
             raise OSError("Endpoint unavailable")
         with patch("skillstate.targeted.complete", side_effect=first), self.assertRaisesRegex(OSError, "Endpoint unavailable"):
             run(self.args, CONTRACT, self.episodes, None)
-        self.assertTrue((self.out / "target.json").is_file())
+        self.assertFalse((self.out / "target.json").is_file())
         self.assertFalse((self.out / "rounds/0001.json").exists())
-        with patch("skillstate.targeted.complete", return_value=reply(SELECTION)) as retry:
+        proposal = {"question": TARGET["question"], "plan": "transition $event.after", "inputs": ["$event.before"],
+                    "basis": "s1", "local_signals": [], "episode_signals": ["$episode.terminal_reward"]}
+        with patch("skillstate.targeted.complete", return_value=reply(proposal)) as retry:
+            run(self.args, CONTRACT, self.episodes, None)
             run(self.args, CONTRACT, self.episodes, None)
             self.assertEqual(retry.call_count, 1)
+            self.assertEqual(json.loads((self.out/"target.json").read_bytes())["output"]["type"], "number")
         self.args.target = TARGET
         with self.assertRaisesRegex(ValueError, "different inputs"):
             run(self.args, CONTRACT, self.episodes, None)

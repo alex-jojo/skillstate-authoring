@@ -1,0 +1,21 @@
+Buttons with the same glyph share a transition rule. Check whether the clicked cell is 0 or 1 before the click. Even for the same glyph, clicking a 0 can affect neighboring cells differently from clicking a 1.
+Read cells in A B C D E F G H I order, left to right and top to bottom. Apply all changes simultaneously using the original board. Clip at board boundaries, keep every other cell unchanged, and do not trigger chained clicks. The rules apply independently of the goal and remaining clicks. A recorded attempt earns terminal reward 1 for matching its goal and 0 otherwise. There is no intermediate reward.
+
+{"instance_id": "P01", "rows": 3, "columns": 3, "state_order": "ABCDEFGHI", "tiles": [{"button": "A", "row": 1, "column": 1, "glyph": "g1"}, {"button": "B", "row": 1, "column": 2, "glyph": "g3"}, {"button": "C", "row": 1, "column": 3, "glyph": "g3"}, {"button": "D", "row": 2, "column": 1, "glyph": "g3"}, {"button": "E", "row": 2, "column": 2, "glyph": "g2"}, {"button": "F", "row": 2, "column": 3, "glyph": "g2"}, {"button": "G", "row": 3, "column": 1, "glyph": "g2"}, {"button": "H", "row": 3, "column": 2, "glyph": "g1"}, {"button": "I", "row": 3, "column": 3, "glyph": "g1"}]}
+
+Infer a reusable skill from the supplied trajectories for this instance. Compare observations across cases, combine partial evidence and check proposed rules against counterexamples. Preserve unresolved alternatives when several rules fit the records.
+
+### Public task context
+
+Recover the state-transition rule for each of the three visible glyphs g1, g2, and g3 from the recorded attempts.
+Compare the complete board before and after each click. For each glyph, infer which cells change, the conditions under which they change, and how the rule applies at board boundaries.
+Use the inferred rules to predict the complete board after one specified click on a new board.
+The recorded goal explains the historical attempt. The reusable skill must describe transition rules that also apply to other boards and goals.
+Observed transitions in an unsuccessful attempt are evidence of the environment's behavior. Keep repeated clicks and other observations when they help distinguish candidate rules.
+Ground each claim in the supplied observations. State uncertainty when the supplied evidence does not identify a rule.
+Write the skill in English.
+Include a section for each glyph with supporting evidence and an application procedure.
+
+### Skill output
+
+Use only this context and the supplied training evidence. Interpret intermediate observations and the terminal outcome according to the public feedback semantics. A failed episode can contain correct individual steps. Return one concise English Markdown skill for future tasks in the same instance. Describe the supported rules, their applicability and any unresolved cases. Cite trajectory IDs and observations. Write the skill without executing a tool or answering a test question.

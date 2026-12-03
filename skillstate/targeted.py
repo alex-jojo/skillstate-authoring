@@ -1,10 +1,11 @@
 """Target-first authoring from a public solver interface and visible training records."""
+import hashlib
 import json
 import re
 
 from . import grid_edits
-from .authoring import TARGET_TYPES, exact_keys, validate_target
-from .expressions import Unobserved, canonical, evaluate, json_type
+from .authoring import decision_units, exact_keys
+from .expressions import Unobserved, canonical, describe, evaluate, json_type
 from .patch_wire import clauses, packet
 from .thinking_patch import complete_structured
 from .vllm_client import complete
@@ -23,12 +24,21 @@ def request(config, episode_id, stage, instruction, data, schema, check):
     """Retry semantic errors locally; transport failures leave the round resumable."""
     feedback = ""
     for attempt in range(1, 4):
-        messages = [{"role": "system", "content": instruction},
-                    {"role": "user", "content": canonical(data)}]
+        profile = getattr(config, "bench_prompt", None)
+        system = profile.system if profile else instruction
+        user = canonical(data)
+        if profile:
+            user = (f"Intermediate {stage} step in producing the requested Skill. {instruction}\n"
+                    f"Return the structured result for this step.\n\n{user}")
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if feedback:
             messages.append({"role": "user", "content": feedback})
         audit = {"episode": episode_id, "stage": stage, "attempt": attempt, "accepted": False,
                  "thinking_requested": getattr(config, "thinking", False)}
+        if stage == "membership_rule":
+            audit["member"] = data["member"]
+        if profile:
+            audit["system_prompt_sha256"] = hashlib.sha256(messages[0]["content"].encode("utf-8")).hexdigest()
         try:
             if getattr(config, "thinking", False):
                 response = complete_structured(config.endpoint.rstrip("/"), config.model, messages, schema, attempt)
@@ -55,26 +65,6 @@ def request(config, episode_id, stage, instruction, data, schema, check):
             with (config.out / "calls.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(canonical(audit) + "\n")
     return None, feedback
-
-
-def infer_target(config, contract):
-    field = {"type": {"enum": TARGET_TYPES}, "description": TEXT}
-    schema = obj({"question": TEXT, "unit": {"enum": ["event", "episode"]},
-                  "inputs": {"type": "array", "items": obj({"name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,39}$"}, **field}),
-                             "minItems": 1, "maxItems": 5}, "output": obj(field),
-                  "feedback": {"enum": ["direct", "transition", "graded"]}})
-    def check(proposal):
-        inputs = {i["name"]: {"description": i["description"], "type": i["type"]} for i in proposal["inputs"]}
-        if len(inputs) != len(proposal["inputs"]):
-            raise ValueError("Input names must be distinct")
-        return validate_target({**proposal, "inputs": inputs})
-    target, error = request(config, None, "target", "Specify the solver's decision unit, pre-decision inputs and "
-                            "required output using only the public task. A trajectory reward is a target only if the "
-                            "solver must predict that reward. Use graded for verdicts on a submitted answer.",
-                            {"public_task": contract}, schema, check)
-    if error:
-        raise ValueError(f"Could not freeze a prediction target from the public task: {error}")
-    return target
 
 
 def field_catalog(episode):
@@ -153,6 +143,8 @@ def reader_patch(selection, choices, target, contract, number):
         reader["each"] = selection["each"]
     if target["feedback"] == "graded":
         verdict = selection["verdict"]
+        if selection["each"] is not None and not verdict.startswith("$event."):
+            raise ValueError("An episode verdict cannot grade every event. Select the verdict recorded on this action.")
         if "boolean" not in fields[verdict]["types"] or verdict in inputs.values() or verdict == observed:
             raise ValueError("Use a separate Boolean grading verdict")
         reader["relation"] = ["if", verdict, "eq", "ne"]
@@ -163,20 +155,31 @@ def coverage(state, row, target):
     seen = {key: set() for key in state.episodes}
     for o in row["evidence"]:
         seen[o["episode_id"]].add((o["iterator"], o["event_index"]))
-    scopes = {r.get("each") for r in state.readers.values() if r["question"] == PRIMARY}
+    readers = [r for r in state.readers.values() if r["question"] == PRIMARY]
     result = {}
     for key, episode in state.episodes.items():
         expected = 1 if target["unit"] == "episode" else None
-        for scope in scopes - {None}:
+        eligible = set()
+        total = {}
+        for reader in readers:
+            scope = reader.get("each")
+            if scope is None:
+                continue
             try:
                 events = evaluate(scope, {"episode": episode})
+                if not isinstance(events, list):
+                    continue
+                total[scope] = len(events)
+                eligible.update((scope, i-1) for i, _, _ in decision_units(reader, episode))
             except Unobserved:
                 continue
-            if isinstance(events, list):
-                expected = (expected or 0) + len(events)
+        if total:
+            expected = len(eligible)
         count = len(seen[key])
-        status = "covered" if count and count == expected else "partial" if count else "pending"
+        status = "covered" if count and count == expected else "out_of_scope" if total and not expected else "partial" if count else "pending"
         result[key] = {"status": status, "observed": count, "expected": expected}
+        if total:
+            result[key]["total_events"] = sum(total.values())
     return result
 
 
@@ -209,7 +212,7 @@ def select_reader(config, state, episode, target, previous_error, existing):
     return patch or {}, error
 
 
-def propose_edits(config, state, episode, row, layout, summary):
+def propose_edits(config, state, episode, row, layout, summary, goal=None):
     board_key, button_key, records, missing = summary
     if missing:
         return {}, "Waiting for in-bounds examples of every conditional edit: " + canonical(missing)
@@ -220,6 +223,8 @@ def propose_edits(config, state, episode, row, layout, summary):
                   "condition": {"enum": ["unconditional", "original_clicked_bit"]}})
     data = {"public_layout": layout, "public_contract": state.contract, "edit_observations": records,
             "available_choices": {k: v["enum"] for k, v in schema["properties"].items()}}
+    if goal:
+        data["skill_goal"] = goal
 
     def check(selection):
         exact_keys(selection, ("group_by", "condition"))
@@ -251,24 +256,30 @@ def propose_edits(config, state, episode, row, layout, summary):
     return patch or {}, error
 
 
-def propose_rule(config, state, episode, target, row):
+def propose_rule(config, state, episode, target, row, goal=None):
     if target["feedback"] == "transition" and target["output"]["type"] == "string":
         layout = grid_edits.public_layout(state.contract)
         if layout:
-            summary = grid_edits.observations(layout, row["evidence"])
+            summary = grid_edits.observations(layout, row["evidence"], row.get("transition_input"))
             if summary:
-                return propose_edits(config, state, episode, row, layout, summary)
+                return propose_edits(config, state, episode, row, layout, summary, goal)
     # Reuse the writer's bounded prediction grammar, narrowing references to actual bindings.
     _, original = packet({"contract": state.contract, "new_episode": episode, "questions": [], "readers": []})
     defs = {k: v for k, v in original["$defs"].items() if k.startswith("pred")}
     defs["pred0"]["anyOf"][0] = {"enum": ["$context." + name for name in row["bindings"]]}
     expr = {"$ref": "#/$defs/pred3"}
+    if goal:
+        if target["feedback"] == "direct" and target["output"]["type"] == "number":
+            return {}, "A numeric measurement needs an interpretation licensed by the skill goal."
+        return scoped_rule(config, state, episode, target, row, goal, defs, expr)
     schema = {"anyOf": [obj({"op": {"enum": ["predict"]}, "predict": expr}),
                         obj({"op": {"enum": ["retain"]}})], "$defs": defs}
     samples = row["evidence"]
     data = {"target": target, "contract": state.contract, "bindings": list(row["bindings"]),
             "observations": samples[:2] + samples[-3:] if len(samples) > 5 else samples,
             "current_predictions": [c["predict"] for c in row["live"][:4]]}
+    if "feedback_frames" in row:
+        data["feedback_by_owner"] = row["feedback_frames"]
     def check(proposal):
         if proposal == {"op": "retain"}:
             return {}
@@ -288,17 +299,170 @@ def propose_rule(config, state, episode, target, row):
     return patch or {}, error
 
 
-def advance(config, state, episode, target, last_error):
-    patch = {}
+def scoped_rule(config, state, episode, interface, row, goal, defs, expr):
+    """Ask for a local operational rule; its consequence and applicability must replay together."""
+    from .authoring import candidate_id
+    grouped = {}
+    for o in row["evidence"]:
+        key = canonical([o["relation"], o["value"]])
+        grouped.setdefault(key, []).append(o)
+    examples = []
+    buckets = [bucket if len(bucket)<=4 else bucket[:2]+bucket[-2:] for bucket in grouped.values()]
+    remaining_chars = 26000
+    for i in range(4):
+        for bucket in buckets:
+            if i >= len(bucket):
+                continue
+            o = bucket[i]
+            sample = {"source":o["source"],"inputs":{k:canonical(v)[:1100] for k,v in o["context"].items()},
+                      "observed":o["value"],"relation":o["relation"]}
+            size = len(canonical(sample))
+            if size <= remaining_chars:
+                examples.append(sample)
+                remaining_chars -= size
+    schema = {"anyOf":[obj({"op":{"enum":["local_rule"]},"applies_when":expr,"consequence":expr}),
+                       obj({"op":{"enum":["unresolved"]},"missing_evidence":TEXT})], "$defs":defs}
+    data = {"skill_goal":goal, "feedback_semantics":interface["feedback"], "evidence_field":interface["output"],
+            "bindings":list(row["bindings"]),"contrasting_examples":examples,
+            "outcome_counts":{k:len(v) for k,v in grouped.items()},
+            "established_rules":[{"when":c["when"],"consequence":c["predict"]} for c in row["live"]]}
+    def check(p):
+        if p.get("op")=="unresolved":
+            exact_keys(p,("op","missing_evidence"))
+            return {},p["missing_evidence"]
+        exact_keys(p,("op","applies_when","consequence"))
+        candidate = {"question":PRIMARY,"when":p["applies_when"],"predict":p["consequence"]}
+        patch = {"candidates":[candidate]}
+        _, checked = state.apply(episode,patch)
+        key = candidate_id(PRIMARY,candidate["when"],candidate["predict"])
+        if not any(candidate_id(PRIMARY,c["when"],c["predict"])==key and c["matches"] for c in checked[PRIMARY]["live"]):
+            raise ValueError("The scoped rule lacks a positive witness or contradicts a historical case.")
+        return patch,None
+    answer,error = request(config,episode["id"],"local_rule",
+        "Advance the requested operational skill. Propose a reusable condition and its supported decision or "
+        "action consequence. Use the verified outcome as a test of the claim. Compare positive and contrary "
+        "cases. Scope the rule to where it applies using bound inputs; partial applicability is welcome. "
+        "If the records do not distinguish alternatives, identify the missing evidence.",
+        data,schema,check)
+    return answer if answer is not None else ({},error)
+
+
+def render_local(goal, interface, row):
+    lines = ["# "+goal["objective"], "", "## Supported local rules", ""]
+    for c in row["live"]:
+        if not c["matches"]:
+            continue
+        condition = "For the observed cases" if c["when"] is True else "When "+describe(c["when"])
+        outcome = describe(c["predict"])
+        action = ("choose "+outcome if interface["feedback"]=="graded" else
+                  f"expect {interface['output']['description']} to be {outcome}")
+        refs = list(dict.fromkeys([c["matches"][0],c["matches"][-1]]))
+        lines.append(f"- {condition}, {action}. Evidence: {', '.join(refs)}.")
+    lines.extend(["","Cases outside the verified conditions remain unresolved."])
+    return "\n".join(lines)+"\n"
+
+
+def write_procedure(config, goal, skill, report, state, episode):
+    """Let the final writing step select public instructions; verified decisions stay executable."""
+    if any(not check["matches"] for check in report.get("terminal_checks",[])):
+        return {"steps":[],"diagnostic":"Conflicting whole-submission evidence"}
+    public = {k:v for k,v in clauses(state.contract).items() if not v.startswith("#")
+              and not re.search(r"\b(skill|markdown|trajectory|trajectories|cite)\b",v,re.I)}
+    if not public:
+        return {"steps":[],"diagnostic":None}
+    plan = report.get("plan")
+    actions = set()
+    if plan and report.get("labels"):
+        reader = state.readers[plan["reader"]]
+        for ep in state.episodes.values():
+            try:
+                events = evaluate(plan["each"], {"episode":ep})
+            except Unobserved:
+                continue
+            for event in events:
+                try:
+                    evaluate(reader["first_by"], {"episode":ep,"event":event})
+                    name = evaluate(plan["action"], {"episode":ep,"event":event})
+                except Unobserved:
+                    continue
+                if isinstance(name,str):
+                    actions.add(name)
+        closing = plan["closing_value"]
+        # Only operative clauses can be inserted into a solver-facing procedure.
+        # The chronology comes from the verified action/closing binding.
+        tools = actions | {closing}
+        action_clauses = {
+            k:v for k,v in public.items() if any(re.search(r"\b"+re.escape(a)+r"\b",v,re.I) for a in tools)
+        }
+        place = {k:v for k,v in action_clauses.items() if any(re.search(r"\b"+re.escape(a)+r"\b",v,re.I)
+                                                               for a in actions)}
+        finish = {k:v for k,v in action_clauses.items() if re.search(r"\b"+re.escape(closing)+r"\b",v,re.I)}
+        if place and finish:
+            def signatures(options, names):
+                return {k:v for k,v in options.items() if any(re.search(r"\b"+re.escape(a)+r"\(",v,re.I)
+                                                               for a in names)} or options
+            place, finish = signatures(place, actions), signatures(finish, [closing])
+            schema = obj({"selection_instruction":{"enum":list(place)}, "completion_instruction":{"enum":list(finish)}})
+            def compose(p):
+                selection = place[p["selection_instruction"]]
+                completion = finish[p["completion_instruction"]]
+                def command(name, clause):
+                    match = re.search(r"\b"+re.escape(name)+r"\([^()\n]*\)",clause,re.I)
+                    return match[0] if match else name
+                chosen = sorted(a for a in actions if re.search(r"\b"+re.escape(a)+r"\b",selection,re.I))
+                if len(chosen)!=1:
+                    raise ValueError("Select an instruction that identifies one operation for placing a member.")
+                final_name = command(closing,completion)
+                quantity = plan["quantity_basis"]
+                if re.search(r"\b"+re.escape(closing)+r"\b",quantity,re.I):
+                    last_step = re.sub(r"\b"+re.escape(closing)+r"\b(?:\(\))?",lambda _: "`"+final_name+"`",
+                                       quantity,count=1,flags=re.I)
+                else:
+                    last_step = quantity + f" Submit using `{final_name}`."
+                return ["Read the current attributes and evaluate each member's inclusion condition.",
+                        f"For each included member, use `{command(chosen[0],selection)}` once with its identifier.",
+                        last_step]
+            steps,error = request(config,episode["id"],"write_skill",
+                "Finalize the requested skill using the verified per-member entries and their evidence. "
+                "Select the public instruction for the operation that adds a member and the instruction for the "
+                "operation that submits the completed collection. Prefer exact tool signatures. The writer combines "
+                "your selections with the verified table and the public quantity requirement in execution order.",
+                {"skill_goal":goal,"verified_draft":skill,"selection_clauses":place,"completion_clauses":finish},
+                schema,compose)
+            return {"steps":steps or [],"diagnostic":error}
+    schema = obj({"procedure_clauses":{"type":"array","items":{"enum":list(public)},"minItems":0,"maxItems":6}})
+    def check(p):
+        exact_keys(p,("procedure_clauses",))
+        steps = list(dict.fromkeys(public[k].lstrip("- ") for k in p["procedure_clauses"]))
+        return steps
+    steps,error = request(config,episode["id"],"write_skill",
+        "Finalize the English Markdown skill requested by the public author instructions. The verified entries "
+        "and their citations are already in the draft. Select public operational clauses in execution order to "
+        "complete its procedure, including exact tool names, quantities and completion conditions where applicable. "
+        "Select no clauses if the goal or existing draft needs no additional procedure.",
+        {"skill_goal":goal,"verified_draft":skill,"public_clauses":public,"actions":sorted(actions)},schema,check)
+    return {"steps":steps or [],"diagnostic":error}
+
+
+def advance(config, state, episode, target, last_error, initial_patch=None, signals=None, goal=None, induction=None):
+    patch = dict(initial_patch or {})
     if PRIMARY not in state.questions:
         patch["questions"] = [{"id": PRIMARY, "question": target["question"], "target": target}]
     state, checked = state.apply(episode, patch)
     progress = coverage(state, checked[PRIMARY], target)
-    waiting = [k for k, item in progress.items() if item["status"] != "covered"]
-    action = "reused"
-    if waiting:
+    waiting = [k for k, item in progress.items() if item["status"] in ("partial", "pending")]
+    action = "acquired" if initial_patch else "reused"
+    if waiting and not initial_patch:
         key = episode["id"] if episode["id"] in waiting else waiting[0]
-        change, error = select_reader(config, state, state.episodes[key], target, last_error, checked[PRIMARY]["evidence"])
+        if signals is None:
+            change, error = select_reader(config, state, state.episodes[key], target, last_error, checked[PRIMARY]["evidence"])
+        else:
+            from .acquisition import discover
+            existing = {(o["iterator"], o["event_index"]) for o in checked[PRIMARY]["evidence"] if o["episode_id"] == key}
+            result, error = discover(config, state, state.episodes[key], target, last_error, existing)
+            change = result[1] if result else {}
+            if result and result[2] not in signals:
+                signals = [*signals, result[2]]
         if change:
             state, checked = state.apply(episode, change)
             patch.update(change)
@@ -308,9 +472,30 @@ def advance(config, state, episode, target, last_error):
             action, last_error = "deferred", error
     rule_error = None
     if checked[PRIMARY]["evidence"] and not getattr(config, "evidence_only", False):
-        change, rule_error = propose_rule(config, state, episode, target, checked[PRIMARY])
+        row = checked[PRIMARY]
+        if signals:
+            from .acquisition import feedback_frames
+            row = {**row, "feedback_frames": [frame for signal in signals for frame in feedback_frames(episode, signal)]}
+            row["transition_input"] = signals[0].get("transition_input")
+        from . import membership
+        previous = induction or {}
+        plan = previous.get("plan")
+        if goal and not plan:
+            plan, rule_error = membership.interpret(config, state, episode, goal)
+        if plan:
+            try:
+                induction = membership.update(config,state,episode,row,goal,plan,previous)
+                rule_error = induction.get("diagnostic")
+            except (Unobserved, ValueError) as exc:
+                # Withdraw earlier exports when new records invalidate the interpretation.
+                induction = {"plan":plan, "diagnostic":str(exc), "rules":{}}
+                rule_error = str(exc)
+            change = {}
+        else:
+            change, rule_error = propose_rule(config, state, episode, target, row, goal)
         if change:
             state, checked = state.apply(episode, change)
             patch.update(change)
     return patch, state, checked, {"reader_action": action, "coverage": progress, "reader_error": last_error,
-                                   "rule_error": rule_error}
+                                   "rule_error": rule_error, **({"signals": signals} if signals is not None else {}),
+                                   **({"induction":induction} if induction else {})}

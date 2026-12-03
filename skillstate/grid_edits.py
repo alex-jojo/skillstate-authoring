@@ -78,13 +78,14 @@ def execute(board, button, program):
     return "".join(result)
 
 
-def observations(layout, evidence):
+def observations(layout, evidence, transition_input=None):
     """Summarize only verified, prefix-visible pairs. Keep edge-clipped effects distinguishable."""
     size = len(layout["buttons"])
     if not evidence or any(o["relation"] != "eq" or not binary_board(o["value"], size) for o in evidence):
         return None
     names = evidence[0]["context"]
-    boards = [k for k in names if all(binary_board(o["context"].get(k), size) for o in evidence)]
+    boards = [k for k in names if (transition_input is None or k == transition_input)
+              and all(binary_board(o["context"].get(k), size) for o in evidence)]
     actions = [k for k in names if all(o["context"].get(k) in tuple(layout["buttons"]) for o in evidence)]
     if len(boards) != 1 or len(actions) != 1 or boards == actions:
         return None

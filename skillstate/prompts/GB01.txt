@@ -1,0 +1,54 @@
+Infer a reusable skill from the supplied trajectories for this instance. Compare observations across cases, combine partial evidence and check proposed rules against counterexamples. Preserve unresolved alternatives when several rules fit the records.
+
+### Public task context
+
+### Task
+
+Pack and seal the gift box for the current order. The shelf lists the available items. Use the current observation and any supplied reference material.
+
+### Fact definitions
+
+- birthday is true when "Birthday occasion" is marked Yes on the order slip and false when it is marked No.
+- member is true when the customer is a store member and false when they have no store membership.
+- first_order is true for the customer's first purchase from this store and false when they have bought here before.
+- gift_wrap is true when "Gift wrapping" is marked Yes on the order slip and false when it is marked No.
+- courier is true for courier delivery and false for pickup at the counter.
+
+### Historical records
+
+Each recorded attempt is a separate episode. Its task_success grades the final result. A failed outcome alone does not identify a particular mistake. In a successful attempt, the sealed box shows exactly which items were required and how many units of each. When two attempts have the same order attributes, compare the quantities in their final boxes.
+
+### Policy
+
+This store uses one fixed packing policy. Decide whether each shelf item belongs in the box. Each candidate may be always required, never required, or required according to at most two of the five attributes. Evaluate each candidate separately.
+
+### Available tools
+
+- pack(item) — item is one shelf ID (string).
+- seal() — takes an empty arguments object.
+
+The box starts empty. Each pack call adds one unit, even if that item is already present. Items cannot be removed. The observation shows the box, the remaining calls, and the session status.
+
+### Completion
+
+Call seal when the box contains exactly one unit of every required item and no other items. Packing order is unrestricted. Reserve one call to finish. The final grade is hidden during the current episode.
+
+In each historical episode, observation.reward records the points earned by that action. The first successful pack of each required item earns 1. The first pack of an unneeded item, extra copies, invalid calls and sealing earn 0. An item never packed has no step label. A failed box can contain rewarded steps, and full process credit can coexist with an incorrect final box. task_success grades the sealed box.
+
+At the top level, ok (boolean) says whether the tool call succeeded. If false, error (string) explains the rejection. calls_left (integer) counts the remaining calls. box is the entire updated array of item IDs, including duplicates. status is open, sealed, or exhausted. Only open permits another action.
+
+The episode allows 12 calls, including rejected calls and submission. Live observations hide step rewards.
+
+Shelf (item ID to name): {"a":"Tea","b":"Cookies","c":"Birthday card","d":"Tasting sample","e":"Decorative ribbon","f":"Extra cushioning pad","x":"Brand sticker","y":"Coaster"}
+
+You are learning one reusable gift-packing skill from recorded interactions at a single store.
+
+Recover the inclusion condition for each of a, b, c, d, e, f, x and y. Compare the public order attributes with the contents of correctly sealed boxes. Use unsuccessful attempts as constraints. When a failed sealed box differs from a successful box on the same profile by exactly one unit, record the specific difference. A successful pack call confirms placement only.
+
+Ground each claim in the supplied records. Cite trajectory IDs and step numbers. Treat each attempt as a fresh session. With one trajectory, preserve profile-specific evidence and unresolved alternatives. With multiple trajectories, check proposed rules against positive and negative examples. Do not infer a required packing order from a demonstration.
+
+Return one concise Markdown skill in English. Include one applicability entry per item, a packing and sealing procedure, and any unresolved uncertainty. Preserve exact tool names and item IDs. Use only the supplied public training records.
+
+### Skill output
+
+Use only this context and the supplied training evidence. Interpret intermediate observations and the terminal outcome according to the public feedback semantics. A failed episode can contain correct individual steps. Return one concise English Markdown skill for future tasks in the same instance. Describe the supported rules, their applicability and any unresolved cases. Cite trajectory IDs and observations. Write the skill without executing a tool or answering a test question.

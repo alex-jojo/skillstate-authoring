@@ -135,30 +135,69 @@ def observation_fields(reader, env, index, relation):
     raise Unobserved("No recorded field outside the pre-decision context supports this observation")
 
 
+def decision_units(reader, episode, events=None):
+    if events is None:
+        events = evaluate(reader["each"], {"episode": episode}, check_types=True) if "each" in reader else [None]
+    if not isinstance(events, list):
+        raise OperandTypeError("each must select a list")
+    seen, uncertain = set(), set()
+    for index, event in enumerate(events, 1):
+        env = {"episode": episode, "event": event, "previous": events[index - 2] if index > 1 else None}
+        try:
+            eligible = truth(evaluate(reader.get("when", True), env, check_types=True))
+            if eligible and "first_by" in reader:
+                key = canonical(evaluate(reader["first_by"], env))
+                eligible = key not in seen
+                seen.add(key)
+                if eligible and key in uncertain:
+                    raise Unobserved("An earlier occurrence has unknown eligibility")
+        except Unobserved as exc:
+            if "first_by" in reader:
+                try:
+                    uncertain.add(canonical(evaluate(reader["first_by"], env)))
+                except Unobserved:
+                    pass
+            yield index, env, exc
+            continue
+        if eligible:
+            yield index, env, None
+
+
 def observe(reader, episode, counts=None):
     if counts is None:
         counts = Counter()
-    env = {"episode": episode}
     evidence, gaps = [], []
     base = f"{episode['id']}/{reader['id']}"
     try:
-        events = evaluate(reader["each"], env, check_types=True) if "each" in reader else [None]
+        events = evaluate(reader["each"], {"episode": episode}, check_types=True) if "each" in reader else [None]
         if not isinstance(events, list):
             raise OperandTypeError("each must select a list")
     except Unobserved as exc:
         return [], [{"source": base, "stage": "each", "reason": str(exc), "type_error": isinstance(exc, OperandTypeError)}]
     counts["selected"] += len(events)
-    for index, event in enumerate(events, 1):
-        env["event"] = event
-        env["previous"] = events[index - 2] if index > 1 else None
+    for index, env, guard_error in decision_units(reader, episode, events):
         source = f"{base}/{index}" if "each" in reader else base
         stage = "when"
         try:
-            if not truth(evaluate(reader.get("when", True), env, check_types=True)):
-                continue
+            if guard_error:
+                raise guard_error
             counts["guard_matches"] += 1
             stage = "context"
-            context = {k: evaluate(v, env, check_types=True) for k, v in reader["context"].items()}
+            context, input_fields = {}, {}
+            for key, expr in reader["context"].items():
+                if isinstance(expr, str) and expr.startswith("$past."):
+                    path = "$event." + expr[len("$past."):]
+                    values, pointers = [], []
+                    for position in range(index - 1):
+                        try:
+                            values.append(evaluate(path, {"event": events[position]}))
+                        except Unobserved:
+                            continue
+                        pointers.extend(field_pointer(p) for p in record_paths([path], reader, env, position + 1))
+                    context[key], input_fields[key] = values, pointers
+                else:
+                    context[key] = evaluate(expr, env, check_types=True)
+                    input_fields[key] = sorted(field_pointer(p) for p in record_paths([expr], reader, env, index))
             stage = "relation"
             relation = evaluate(reader.get("relation", "eq"), env, check_types=True)
             if relation not in ("eq", "ne", "one_of"):
@@ -169,7 +208,7 @@ def observe(reader, episode, counts=None):
                 raise OperandTypeError("one_of requires a nonempty array")
             fields = observation_fields(reader, env, index, relation)
             evidence.append(dict(source=source, context=context, relation=relation, value=value,
-                                 fields=fields))
+                                 fields=fields, input_fields=input_fields))
         except Unobserved as exc:
             gaps.append({"source": source, "stage": stage, "reason": str(exc), "type_error": isinstance(exc, OperandTypeError)})
     return evidence, gaps
@@ -296,7 +335,8 @@ class AuthoringState:
                     raise ValueError("The finite enumerator supports at most two distinct Boolean inputs per rule")
             bind(state.questions, key, question)
         for reader in patch.get("readers", []):
-            exact_keys(reader, ("id", "question", "basis", "context", "observed"), ("each", "when", "relation"))
+            exact_keys(reader, ("id", "question", "basis", "context", "observed"),
+                       ("each", "when", "relation", "first_by"))
             if reader["question"] not in state.questions or not isinstance(reader["context"], dict):
                 raise ValueError("A reader needs a known question and a context mapping")
             require_basis(reader, self.contract)
@@ -308,7 +348,14 @@ class AuthoringState:
                     validate(reader["each"], {"episode"}, "array")
                 for key, expr in reader["context"].items():
                     identifier(key)
-                    validate(expr, roots)
+                    if isinstance(expr, str) and expr.startswith("$past.") and "each" in reader:
+                        validate(expr, {"past"})
+                    else:
+                        validate(expr, roots)
+                if "first_by" in reader:
+                    if "each" not in reader:
+                        raise ValueError("first_by needs an event iterator")
+                    validate(reader["first_by"], {"event"})
                 validate(reader["observed"], roots)
                 guard = reader.get("when", True)
                 validate(guard, roots, "boolean")

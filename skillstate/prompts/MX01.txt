@@ -1,0 +1,22 @@
+Task Definition
+Read one complete email and choose its priority under the current organization's policy. P0 is the most urgent priority and P3 is the least urgent.
+
+Shared Public Task Structure
+a = The email reports a service failure.
+b = The customer's business is affected.
+c = No workaround is available.
+d = The email states a deadline for completing the work. Any stated deadline counts, however near or far.
+e = The sender is an executive.
+f = The sender explicitly asks for urgent or immediate action. A request to follow the usual schedule makes f false, even if a deadline is near or the customer's work is blocked.
+
+Each instance has three ordered conditions and a default. Evaluate the conditions in order and use the first true condition. If all three are false, use the default. The three conditions and the default map to four different options. Each of the six facts occurs exactly once across the three conditions.
+Condition syntax: Use one positive fact, two or three facts joined by AND or by OR, or (X AND Y) OR Z. AND takes precedence over OR.
+
+Feedback Semantics
+Each historical submission concerns one independent observation. Correct feedback confirms the submitted label for that observation. Incorrect feedback rules out only the submitted label for that observation. The correct label remains unknown from that feedback alone.
+The historical submissions are synthetic offline records from the current instance.
+
+Allowed labels: ["P0", "P1", "P2", "P3"]
+
+Skill induction
+Infer a reusable skill from the supplied trajectories for this instance. Compare observations across cases, combine partial evidence and check proposed rules against counterexamples. Preserve unresolved alternatives when several rules fit the records. Cite supporting trajectory IDs. Write one concise English Markdown skill for future cases in this instance. Give instance-specific guidance and unresolved alternatives. Omit the shared task definition, fact glossary, label catalog and feedback instructions.
