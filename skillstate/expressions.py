@@ -3,6 +3,8 @@ from itertools import combinations
 import json
 import operator
 
+from . import grid_edits
+
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
@@ -28,7 +30,7 @@ def check_comparison(left, right):
 
 ARITY = {"literal": 1, "not": 1, "length": 1, "if": 3, "swap": 3,
          "eq": 2, "and": 2, "or": 2, "contains": 2, "pluck": 2, "at": 2,
-         "plus": 2, "minus": 2, "lt": 2, "list": None}
+         "plus": 2, "minus": 2, "lt": 2, "list": None, "grid_edits": 3}
 
 OPERAND_TYPES = {"if": ("boolean", None, None), "and": ("boolean", "boolean"),
                  "or": ("boolean", "boolean"), "not": ("boolean",),
@@ -52,6 +54,14 @@ def validate(expr, roots, expected=None):
             raise ValueError(f"Wrong argument count for {op}")
         if op == "literal":
             kind = json_type(args[0])
+        elif op == "grid_edits":
+            board, button, program = args
+            validate(board, roots, "string")
+            validate(button, roots, "string")
+            if not isinstance(program, list) or len(program) != 2 or program[0] != "literal":
+                raise ValueError("Grid edits require a literal program")
+            grid_edits.validate_program(program[1])
+            kind = "string"
         else:
             operands = OPERAND_TYPES.get(op, (None,) * len(args))
             types = [validate(arg, roots, wanted) for arg, wanted in zip(args, operands)]
@@ -113,6 +123,11 @@ def evaluate(expr, env, *, check_types=False):
     if op == "list":
         return values
     first = values[0]
+    if op == "grid_edits":
+        try:
+            return grid_edits.execute(*values)
+        except ValueError as exc:
+            raise OperandTypeError(str(exc)) from exc
     if op == "not":
         return not truth(first)
     if op == "length" and isinstance(first, (dict, str, list)):

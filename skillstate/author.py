@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 import sys
 
-from .authoring import AuthoringState, render
+from . import targeted
+from .authoring import AuthoringState, render, validate_target
 from .expressions import canonical
 from .vllm_client import complete
 from .thinking_patch import complete_patch
@@ -142,9 +143,19 @@ def run(config, contract, episodes, seed):
     if not all(isinstance(k, str) and k.strip() for k in ids) or len(ids) != len(set(ids)):
         raise ValueError("Trajectory IDs must be distinct nonempty strings")
     out = config.out
-    modules = ("author.py", "authoring.py", "expressions.py", "vllm_client.py", "thinking_patch.py", "patch_wire.py")
+    public_target = getattr(config, "target", None)
+    target_first = bool(config.model and seed is None and not getattr(config, "legacy", False))
+    evidence_only = getattr(config, "evidence_only", False)
+    if (public_target is not None or evidence_only) and not target_first:
+        raise ValueError("A public target or evidence-only run requires an unseeded target-first model run")
+    if public_target is not None:
+        validate_target(public_target)
+    modules = ("author.py", "authoring.py", "expressions.py", "vllm_client.py", "thinking_patch.py", "patch_wire.py",
+               "targeted.py", "grid_edits.py")
     implementation = {name: digest(Path(__file__).with_name(name).read_text(encoding="utf-8")) for name in modules}
-    manifest = {"format": 1, "implementation": implementation, "model": config.model,
+    manifest = {"format": 2, "implementation": implementation, "model": config.model,
+                "protocol": "target_first" if target_first else "joint_patch", "evidence_only": evidence_only,
+                "public_target_sha256": digest(public_target),
                 "thinking": getattr(config, "thinking", False),
                 "contract_sha256": digest(contract), "seed_sha256": digest(seed),
                 "episode_sha256": [digest(e) for e in episodes]}
@@ -160,17 +171,33 @@ def run(config, contract, episodes, seed):
         rounds = out / "rounds"
         rounds.mkdir(exist_ok=True)
         state, readout = AuthoringState(contract), {}
+        progress = {}
+        if target_first:
+            target_file = out / "target.json"
+            if target_file.exists():
+                target = validate_target(load(target_file))
+                if public_target is not None and target != public_target:
+                    raise ValueError("Frozen target differs from the public solver interface")
+            else:
+                target = public_target or targeted.infer_target(config, contract)
+                write_json(target_file, target)
         for n, episode in enumerate(episodes, 1):
             saved = rounds / f"{n:04}.json"
             if saved.exists():
                 turn = load(saved)
                 if turn["episode_sha256"] != digest(episode):
                     raise ValueError(f"Checkpoint mismatch at round {n}")
+                if target_first:
+                    if turn["target_sha256"] != digest(target):
+                        raise ValueError(f"Target changed at round {n}")
+                    progress = turn["progress"]
                 state, readout = state.apply(episode, turn["patch"])
                 continue
             if n == 1 and seed is not None:
                 state, readout = state.apply(episode, seed)
-            if config.model:
+            if target_first:
+                patch, state, readout, progress = targeted.advance(config, state, episode, target, progress.get("reader_error"))
+            elif config.model:
                 patch, state, readout = propose(config, state, episode, readout)
             else:
                 patch = {}
@@ -178,10 +205,19 @@ def run(config, contract, episodes, seed):
             if n == 1 and seed is not None:
                 patch = {k: seed.get(k, []) + patch.get(k, []) for k in ("questions", "readers", "candidates")}
             write_json(saved, {"episode_id": episode["id"], "episode_sha256": digest(episode),
+                               **({"target_sha256": digest(target), "progress": progress} if target_first else {}),
                                "patch": patch, "readout": summarize(readout)})
+        outcome = {}
+        if target_first:
+            coverage = targeted.coverage(state, readout[targeted.PRIMARY], target)
+            outcome = {"target": target, "coverage": coverage,
+                       "pending_episodes": [key for key, row in coverage.items() if row["status"] != "covered"]}
         write_json(out / "state.json", {"contract": contract, "episodes": state.episodes, "questions": state.questions,
-                                         "readers": state.readers, "candidates": state.candidates, "readout": readout})
-        write_text(out / "SKILL.md", render(readout))
+                                         "readers": state.readers, "candidates": state.candidates, "readout": readout, **outcome})
+        skill = render({targeted.PRIMARY: readout[targeted.PRIMARY]} if target_first else readout)
+        if evidence_only:
+            skill = f"# {target['question']}\n\nEvidence acquisition only. No prediction rule was evaluated.\n"
+        write_text(out / "SKILL.md", skill)
     return state, readout
 
 
@@ -192,6 +228,9 @@ def main():
     source.add_argument("--trajectories", type=Path, help="JSONL file of raw training trajectories")
     parser.add_argument("--contract", type=Path, help="Public contract text for a JSONL input")
     parser.add_argument("--seed", type=Path, help="Optional declarative proposal patch for offline replay")
+    parser.add_argument("--target", type=Path, help="Public solver target JSON, with decision unit and typed input/output slots")
+    parser.add_argument("--evidence-only", action="store_true", help="Stop after acquiring and replaying target observations")
+    parser.add_argument("--legacy", action="store_true", help="Use the original joint-patch model author")
     parser.add_argument("--model", help="Model served by the configured OpenAI-compatible vLLM endpoint")
     parser.add_argument("--thinking", action="store_true", help="Enable Qwen thinking and verify reasoning on each response")
     parser.add_argument("--endpoint", default="http://127.0.0.1:8000/v1")
@@ -202,8 +241,12 @@ def main():
         parser.error("JSONL requires --contract; choose --model, --seed or both")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    args.target = load(args.target) if args.target else None
     if args.staged:
-        contract = load(args.staged / "schema.json")["contract"]
+        schema = load(args.staged / "schema.json")
+        contract = schema["contract"]
+        if args.target is None and args.model and not (args.legacy or args.seed):
+            args.target = schema.get("prediction_target")
         files = sorted((p for p in args.staged.glob("*.json") if p.stem.isdecimal()), key=lambda p: int(p.stem))
         episodes = [load(p)["trajectory"] for p in files[:args.limit]]
     else:

@@ -21,16 +21,23 @@ Start a compatible vLLM service serving Qwen3-8B. The thinking client uses the s
 python -m skillstate.author --contract public-contract.txt --trajectories training.jsonl --model Qwen3-8B --thinking --endpoint http://127.0.0.1:8000/v1 --out runs/learned
 ```
 
-The model starts with an empty state when the seed is omitted. On each round it receives the public contract, earlier questions and readers, a summary of the previous readout and one new trajectory. The writer checks proposals against the full trajectory history. Repeating the command with the same output directory resumes matching checkpoints.
+An unseeded model run first freezes the decision unit, inputs and output. Supply a public solver interface with `--target FILE` or the staged schema's `prediction_target` field. With neither, the model proposes the target from the contract before seeing any episodes. For each uncovered unit the model selects fields from a catalog of observed paths and types. The writer compiles the selection, replays it, and sends verified observations and bound input names to the rule stage. Repeating the command with the same output directory resumes matching checkpoints.
+
+The target is a JSON object with `question`, `unit` (`event` or `episode`), `feedback` (`direct`, `transition` or `graded`), named `inputs`, and one `output`. Each slot has a JSON `type` and a public `description`. Optional `enum` and string `pattern` constrain values. Set an event input's `scope` to `unit` when it must come from the current decision. The target describes the interface without specifying trajectory paths.
+
+Use `--evidence-only` to isolate extraction. Each checkpoint records coverage and the last selection diagnostic. When a reader cannot be repaired within three attempts, the episode stays pending and a later reader can recover it through replay. Inspect `state.json` for the final coverage and `calls.jsonl` for the model's actual proposals. For the original joint-patch protocol, use `--legacy`. A supplied seed also uses the joint-patch protocol.
 
 ## How the code fits together
 
 - [State and rendering](skillstate/authoring.py) validates patches, extracts observations, compares predictions with historical evidence and renders the final Skill.
 - [Expressions](skillstate/expressions.py) interprets reader and candidate expressions and enumerates explicitly bounded Boolean classes.
 - [Writer](skillstate/author.py) loads the input, proposes updates, checkpoints each round and exports the state.
+- [Target-first author](skillstate/targeted.py) selects reader fields, tracks decision coverage, and proposes rules over verified observations.
 - [Thinking client](skillstate/thinking_patch.py), [patch grammar](skillstate/patch_wire.py) and [chat client](skillstate/vllm_client.py) implement the model interfaces.
 
 ## Reader evidence
+
+For a binary grid with a public rectangular button/glyph layout, the rule stage compares each verified transition with its original board. The model chooses how to share an edit rule across buttons and whether to branch on the original clicked bit. The fitter learns each relative flip from in-bounds observations and reports a pair of conflicting sources when a proposed grouping fails. A clipped position supplies no observation about that offset. The interpreter applies the learned flips simultaneously and checks the resulting grid against every available transition. The writer renders the accepted program as instructions and a glyph table in `SKILL.md`. This hypothesis class describes conditional flip masks. Data incompatible with that class use the existing expression proposer.
 
 A reader can extract a recorded result, use an outcome to guard a constant, or use a verdict to select the observation relation. The writer rejects new readers whose claims have no source field. During replay, each admitted observation lists its source fields as JSON Pointers into the original episode. A missing field produces a gap. A field that explicitly records `false` or `null` can still supply an observed value.
 
