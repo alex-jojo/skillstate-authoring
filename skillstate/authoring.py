@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 import hashlib
 import re
 
+from .grid_edits import describe_program
 from .expressions import (OperandTypeError, Unobserved, boolean_functions, canonical, describe, evaluate,
-                          evidence_paths, field_path, project_field, truth, validate)
+                          evidence_paths, field_path, json_type, project_field, truth, validate)
 
 
 def identifier(value):
@@ -18,6 +19,40 @@ def identifier(value):
 def exact_keys(obj, required, optional=()):
     if not isinstance(obj, dict) or not set(required) <= obj.keys() <= set(required) | set(optional):
         raise ValueError(f"Expected fields {required} with optional fields {optional}")
+
+
+TARGET_TYPES = ["string", "boolean", "number", "array", "object"]
+
+
+def validate_target(target):
+    exact_keys(target, ("question", "unit", "inputs", "output", "feedback"))
+    if not isinstance(target["question"], str) or not target["question"].strip() or len(target["question"].splitlines()) != 1:
+        raise ValueError("Supply one operational prediction question")
+    if target["unit"] not in ("episode", "event") or target["feedback"] not in ("direct", "transition", "graded"):
+        raise ValueError("Unknown decision unit or feedback semantics")
+    if not isinstance(target["inputs"], dict) or not target["inputs"]:
+        raise ValueError("Specify the inputs available to the solver")
+    for name in target["inputs"]:
+        identifier(name)
+    for name, spec in [*target["inputs"].items(), (None, target["output"])]:
+        exact_keys(spec, ("type", "description"), ("pattern", "enum", "scope") if name else ("pattern", "enum"))
+        if "scope" in spec and spec["scope"] not in ("unit", "episode"):
+            raise ValueError("An input scope must be unit or episode")
+        if spec["type"] not in TARGET_TYPES or not isinstance(spec["description"], str) or not spec["description"].strip():
+            raise ValueError("Each field needs its public type and meaning")
+        if "pattern" in spec:
+            if spec["type"] != "string":
+                raise ValueError("Only string fields take a pattern")
+            re.compile(spec["pattern"])
+        if "enum" in spec and (not isinstance(spec["enum"], list) or not spec["enum"]):
+            raise ValueError("enum must list allowed values")
+    return target
+
+
+def matches_spec(value, spec):
+    return (json_type(value) == spec["type"] and
+            ("pattern" not in spec or re.fullmatch(spec["pattern"], value) is not None) and
+            ("enum" not in spec or canonical(value) in {canonical(v) for v in spec["enum"]}))
 
 
 def bind(mapping, key, value):
@@ -140,13 +175,24 @@ def observe(reader, episode, counts=None):
     return evidence, gaps
 
 
-def replay_reader(reader, episodes, finite=None):
+def replay_reader(reader, episodes, finite=None, target=None):
     counts = Counter()
     evidence, gaps = [], []
     for episode in episodes:
         observed, missing = observe(reader, episode, counts)
         gaps.extend(missing)
         for obs in observed:
+            if target:
+                obs["episode_id"] = episode["id"]
+                obs["event_index"] = int(obs["source"].rsplit("/", 1)[1]) - 1 if "each" in reader else None
+                obs["iterator"] = reader.get("each")
+                inputs = target["inputs"]
+                if (set(inputs) != set(obs["context"]) or
+                        any(not matches_spec(obs["context"][k], spec) for k, spec in inputs.items()) or
+                        not matches_spec(obs["value"], target["output"])):
+                    gaps.append({"source": obs["source"], "stage": "target", "type_error": True,
+                                 "reason": "Observation does not match the public input or output format"})
+                    continue
             if finite:
                 names = finite["features"]
                 values = obs["value"] if obs["relation"] == "one_of" else [obs["value"]]
@@ -230,9 +276,11 @@ class AuthoringState:
             if not isinstance(entries, list):
                 raise ValueError(f"{name} must be a list")
         for question in patch.get("questions", []):
-            exact_keys(question, ("id", "question"), ("boolean_class",))
+            exact_keys(question, ("id", "question"), ("boolean_class", "target"))
             key = identifier(question["id"])
             title = question["question"]
+            if "target" in question and validate_target(question["target"])["question"] != title:
+                raise ValueError("Use the frozen prediction question")
             if not isinstance(title, str) or not title.strip() or len(title.splitlines()) != 1:
                 raise ValueError("Use one line for the question")
             if "boolean_class" in question:
@@ -315,7 +363,7 @@ class AuthoringState:
             for reader in self.readers.values():
                 if reader["question"] != key:
                     continue
-                observed, missing, report = replay_reader(reader, self.episodes.values(), finite)
+                observed, missing, report = replay_reader(reader, self.episodes.values(), finite, question.get("target"))
                 health[reader["id"]] = report
                 gaps.extend(missing)
                 if report["status"] != "active":
@@ -389,6 +437,11 @@ def render(readout):
         visible = [c for c in row["live"] if c["matches"] or status == "determined_within_declared_class"]
         referenced = set()
         for c in visible[:4]:
+            expr = c["predict"]
+            if c["when"] is True and isinstance(expr, list) and expr[0] == "grid_edits":
+                lines.extend(describe_program(expr[3][1]))
+                lines.extend(["", f"Verified on {len(c['matches'])} recorded transitions.", ""])
+                continue
             referenced.update(candidate_inputs(c["when"], c["predict"]))
             condition = "" if c["when"] is True else f"When {describe(c['when'])}, "
             sources = c["matches"] or [o["source"] for o in row["evidence"]]

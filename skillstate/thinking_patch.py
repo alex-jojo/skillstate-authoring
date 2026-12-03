@@ -23,12 +23,20 @@ def marker(endpoint, model, text):
 
 
 def complete_patch(endpoint, model, messages, contract, attempt):
-    base = endpoint.removesuffix("/v1")
     original = json.loads(messages[1]["content"])
     payload, schema = packet(original)
     compact_messages = [{"role":"system","content":PROMPT},{"role":"user","content":json.dumps(payload,ensure_ascii=False,
                         separators=(",",":"))}] + [m for m in messages[2:] if m["role"]=="user"]
-    chat = post(base + "/tokenize", {"model": model, "messages": compact_messages, "add_generation_prompt": True,
+    response = complete_structured(endpoint, model, compact_messages, schema, attempt)
+    choice = response["choices"][0]
+    if choice["finish_reason"] == "stop":
+        choice["message"]["content"] = json.dumps(expand(json.loads(choice["message"]["content"]), original))
+    return response
+
+
+def complete_structured(endpoint, model, messages, schema, attempt):
+    base = endpoint.removesuffix("/v1")
+    chat = post(base + "/tokenize", {"model": model, "messages": messages, "add_generation_prompt": True,
                                     "chat_template_kwargs": {"enable_thinking": True}})
     prompt = chat["tokens"]
     opening = marker(endpoint, model, "<think>\n")
@@ -55,8 +63,6 @@ def complete_patch(endpoint, model, messages, contract, attempt):
         raise ValueError("Model changed during continuation")
     last = out["choices"][0]
     content = last["text"]
-    if last["finish_reason"] == "stop":
-        content = json.dumps(expand(json.loads(content), original))
     return {"id": out["id"], "model": out["model"], "usage": out["usage"],
             "thinking_metadata": {"tokens": len(tokens), "limit": thought_budget,
                                   "finish_reason": first["finish_reason"], "response_id": reasoning["id"]},

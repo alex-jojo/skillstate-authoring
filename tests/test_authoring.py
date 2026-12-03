@@ -221,7 +221,7 @@ class AuthoringTests(unittest.TestCase):
                 self.assertEqual((health["status"], health["example"]["stage"]), ("invalid", "boolean_class"))
             return {"model": model, "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(replies.pop(0))}}]}
         with TemporaryDirectory() as folder, patch("skillstate.author.complete", side_effect=complete):
-            _, readout = run(SimpleNamespace(model="test", endpoint="http://unused", out=Path(folder)), CONTRACT, episodes, None)
+            _, readout = run(SimpleNamespace(model="test", endpoint="http://unused", legacy=True, out=Path(folder)), CONTRACT, episodes, None)
         row = readout["value"]
         self.assertEqual([o["source"] for o in row["evidence"]], ["2/fixed"])
         self.assertEqual(row["reader_health"]["fixed"]["status"], "active")
@@ -235,7 +235,7 @@ class AuthoringTests(unittest.TestCase):
             return {"model": "test-model", "thinking_metadata": {}, "choices": [{"finish_reason": "stop",
                     "message": {"reasoning_content": "check", "content": json.dumps(obj)}}]}
         with TemporaryDirectory() as folder:
-            args = SimpleNamespace(model="test-model", endpoint="http://unused", thinking=True, out=Path(folder))
+            args = SimpleNamespace(model="test-model", endpoint="http://unused", thinking=True, legacy=True, out=Path(folder))
             with patch("skillstate.author.complete_patch", side_effect=[response(bad), response(good), response({})]) as client:
                 _, final = run(args, CONTRACT, episodes, None)
                 self.assertIn("missing", client.call_args_list[1].args[2][-1]["content"])
@@ -257,7 +257,7 @@ class AuthoringTests(unittest.TestCase):
         responses = [reply({"skill": "unverified free text"}), reply(ungrounded), reply(BASE),
                      reply({"candidates": [candidate(True), candidate("$context.x")]})]
         with TemporaryDirectory() as folder:
-            args = SimpleNamespace(model="test-model", endpoint="http://unused", out=Path(folder))
+            args = SimpleNamespace(model="test-model", endpoint="http://unused", legacy=True, out=Path(folder))
             with patch("skillstate.author.complete", side_effect=responses) as client:
                 _, result = run(args, CONTRACT, episodes, None)
                 self.assertEqual(client.call_count, 4)
